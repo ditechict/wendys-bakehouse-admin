@@ -42,13 +42,17 @@ export const startCardPayment = createServerFn({ method: "POST" })
       }
 
       const origin = new URL(getRequest().url).origin;
+      const { issueOrderStateAccess, buildOrderConfirmedUrl, ORDER_STATE_ACCESS_TTL_MS } =
+        await import("@/lib/order-access.server");
+      const stateExpiresAt = new Date(Date.now() + ORDER_STATE_ACCESS_TTL_MS).toISOString();
+      const stateAccess = issueOrderStateAccess(id, reference, stateExpiresAt);
       const session = await stripe.checkout.sessions.create(
         {
           mode: "payment",
           payment_method_types: ["card"],
           client_reference_id: reference,
-          metadata: { order_id: id, reference },
-          payment_intent_data: { metadata: { order_id: id, reference } },
+          metadata: { order_id: id, reference, payment_stage: "initial" },
+          payment_intent_data: { metadata: { order_id: id, reference, payment_stage: "initial" } },
           ...(data.email ? { customer_email: data.email } : {}),
           line_items: [
             {
@@ -65,7 +69,7 @@ export const startCardPayment = createServerFn({ method: "POST" })
               },
             },
           ],
-          success_url: `${origin}/order-confirmed?ref=${reference}`,
+          success_url: buildOrderConfirmedUrl(origin, reference, stateAccess, stateExpiresAt),
           cancel_url: `${origin}/checkout?cancelled=${reference}`,
         },
         { idempotencyKey: `order-${id}` },
