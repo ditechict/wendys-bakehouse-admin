@@ -1,0 +1,128 @@
+name: Checkout security and build
+
+on:
+  pull_request:
+    paths:
+      - "src/lib/order-access.server.ts"
+      - "src/lib/orders.functions.ts"
+      - "src/lib/order-schemas.ts"
+      - "src/lib/catalog.functions.ts"
+      - "src/lib/shop.ts"
+      - "src/lib/public-pricing.ts"
+      - "src/lib/pricing.server.ts"
+      - "src/components/admin/AdminPricing.tsx"
+      - "src/routes/pricing.tsx"
+      - "src/routes/checkout.tsx"
+      - "src/routes/pay-order.tsx"
+      - "src/components/site/AddToBasket.tsx"
+      - "src/routes/menu.$slug.tsx"
+      - "src/routes/build-your-cake.tsx"
+      - "src/routes/cart.tsx"
+      - "src/routes/order-confirmed.tsx"
+      - "src/routes/index.tsx"
+      - "src/routes/policies.tsx"
+      - "src/components/site/CartDrawer.tsx"
+      - "src/components/site/SiteHeader.tsx"
+      - "src/components/admin/AdminOrders.tsx"
+      - "src/components/admin/AdminSettings.tsx"
+      - "src/lib/order-create.server.ts"
+      - "src/lib/order-status.ts"
+      - "src/lib/admin.functions.ts"
+      - "src/lib/payments.functions.ts"
+      - "src/routes/api/public/stripe-webhook.ts"
+      - "src/integrations/supabase/client.server.ts"
+      - "src/lib/order-lookup-rate-limit.server.ts"
+      - "deploy/supabase/**"
+      - "tests/**"
+      - "scripts/verify-staging-preflight.ts"
+      - "src/lib/staging-preflight.ts"
+      - ".github/workflows/staging-preflight.yml"
+      - ".github/workflows/checkout-security.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-checkout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
+      - name: Test order access capability
+        run: node --experimental-strip-types --test tests/order-access.test.ts
+      - name: Test order lookup security and migration 22
+        run: node --experimental-strip-types --test tests/order-lookup-security.test.ts
+      - name: Test custom cake price matrix
+        run: bun test tests/custom-cake-pricing.test.ts
+      - name: Test finish-specific custom cake minimums
+        run: bun test tests/custom-cake-minimum-price.test.ts
+      - name: Test universal 70 percent deposit and delivery policy
+        run: bun test tests/payment-selection.test.ts
+      - name: Test minimal checkout validation
+        run: bun test tests/minimal-checkout.test.ts
+      - name: Test staging identity guard (no secrets or network)
+        run: node --experimental-strip-types --test tests/staging-preflight.test.ts
+      - name: Confirm public bank endpoint and fallback are absent
+        run: |
+          ! grep -R "getBankDetails" src
+          ! grep -R "FALLBACK_BANK_DETAILS" src
+          ! grep -R "bankDetailsQueryOptions" src
+      - name: Production build (regenerates TanStack route tree)
+        run: bun run build
+      - name: Type check
+        run: bunx tsc --noEmit
+      # Repository-wide Prettier currently reports hundreds of pre-existing
+      # violations; check semantic lint rules on all checkout changes here.
+      - name: Semantic lint for checkout changes
+        run: |
+          bunx eslint --rule 'prettier/prettier: off' \
+            src/lib/order-access.server.ts \
+            src/lib/order-lookup-rate-limit.server.ts \
+            src/lib/orders.functions.ts \
+            src/lib/order-schemas.ts \
+            src/lib/catalog.functions.ts \
+            src/lib/shop.ts \
+            src/routes/checkout.tsx \
+            src/routes/pay-order.tsx \
+            tests/order-access.test.ts \
+            tests/order-lookup-security.test.ts \
+            tests/custom-cake-pricing.test.ts \
+            tests/custom-cake-minimum-price.test.ts \
+            src/lib/custom-cake-contract.ts \
+            src/lib/public-pricing.ts \
+            tests/payment-selection.test.ts \
+            src/lib/payment-selection.ts \
+            tests/staging-preflight.test.ts \
+            tests/minimal-checkout.test.ts \
+            src/lib/order-create.server.ts \
+            src/components/admin/AdminProducts.tsx \
+            src/routes/policies.tsx \
+            src/lib/staging-preflight.ts \
+            scripts/verify-staging-preflight.ts \
+            src/lib/public-pricing.ts \
+            src/lib/pricing.server.ts \
+            src/components/admin/AdminPricing.tsx \
+            src/routes/pricing.tsx \
+            src/components/site/AddToBasket.tsx \
+            'src/routes/menu.$slug.tsx' \
+            src/routes/build-your-cake.tsx \
+            src/routes/cart.tsx \
+            src/routes/order-confirmed.tsx \
+            src/routes/index.tsx \
+            src/routes/policies.tsx \
+            src/components/site/CartDrawer.tsx \
+            src/components/site/SiteHeader.tsx \
+            src/components/admin/AdminOrders.tsx \
+            src/components/admin/AdminSettings.tsx \
+            src/lib/order-create.server.ts \
+            src/lib/order-status.ts \
+            src/lib/admin.functions.ts \
+            src/lib/payments.functions.ts \
+            src/routes/api/public/stripe-webhook.ts

@@ -1,6 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { z } from "zod";
 import { PageHeader, Section } from "@/components/site/Bits";
 import { getOrderPaymentState } from "@/lib/orders.functions";
@@ -25,23 +26,46 @@ export const Route = createFileRoute("/order-confirmed")({
   component: OrderConfirmedPage,
 });
 
+type ConfirmationAccess = { access: string; expiresAt: string };
+
+/** The security token travels in the URL fragment, never in the query string. */
+function readConfirmationAccess(): ConfirmationAccess | null {
+  if (typeof window === "undefined") return null;
+  const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  const access = hash.get("access");
+  const expiresAt = hash.get("expires");
+  if (!access || !/^[a-f0-9]{64}$/.test(access) || !expiresAt) return null;
+  return { access, expiresAt };
+}
+
 function OrderConfirmedPage() {
   const { ref } = Route.useSearch();
   const lookup = useServerFn(getOrderPaymentState);
+  const [access, setAccess] = useState<ConfirmationAccess | null>(null);
+  const [accessReady, setAccessReady] = useState(false);
 
-  const { data } = useQuery({
-    queryKey: ["order-payment-state", ref],
-    enabled: Boolean(ref),
-    queryFn: () => lookup({ data: { reference: ref! } }),
+  useEffect(() => {
+    setAccess(readConfirmationAccess());
+    setAccessReady(true);
+  }, []);
+
+  const { data, error } = useQuery({
+    queryKey: ["order-payment-state", ref, access?.access, access?.expiresAt],
+    enabled: Boolean(ref && access),
+    queryFn: () =>
+      lookup({ data: { reference: ref!, access: access!.access, expiresAt: access!.expiresAt } }),
+    retry: false,
     // Stripe's confirmation usually lands within a second or two of the return trip.
     refetchInterval: (query) =>
       query.state.data?.found && query.state.data.payment_status === "pending" ? 2000 : false,
   });
 
   const paid = data?.found && data.payment_status === "paid";
+  const partiallyPaid = data?.found && data.payment_status === "partially_paid";
   const failed = data?.found && data.payment_status === "failed";
   const refunded = data?.found && data.payment_status === "refunded";
-  const waiting = !data || (data.found && data.payment_status === "pending");
+  const missingAccess = accessReady && (!ref || !access);
+  const waiting = !missingAccess && !error && (!data || (data.found && data.payment_status === "pending"));
 
   return (
     <>
@@ -50,6 +74,8 @@ function OrderConfirmedPage() {
         title={
           paid
             ? "Payment received. Thank you."
+            : partiallyPaid
+              ? "Deposit received. Thank you."
             : failed
               ? "Payment unsuccessful."
               : refunded
@@ -59,6 +85,8 @@ function OrderConfirmedPage() {
         lead={
           paid
             ? "Your order is in the book and Wendy has been notified."
+            : partiallyPaid
+              ? "Your deposit is confirmed. The remaining balance is due before pickup or delivery."
             : failed
               ? "Stripe could not complete the charge and nothing was taken. You can try again at checkout."
               : refunded
@@ -68,12 +96,12 @@ function OrderConfirmedPage() {
       />
       <Section>
         <div className="max-w-[70ch] space-y-6">
-          {paid && data.found && (
+          {(paid || partiallyPaid) && data.found && (
             <div className="border-t border-border pt-5">
-              <h2 className="font-display text-xl">Paid {formatMoney(data.due_now_cents)}</h2>
+              <h2 className="font-display text-xl">Paid to date {formatMoney(data.amount_paid_cents)}</h2>
               {data.balance_cents > 0 ? (
                 <p className="mt-2 text-sm text-muted-foreground">
-                  That covers the amount due now. The remaining {formatMoney(data.balance_cents)} is
+                  The remaining {formatMoney(data.balance_cents)} is
                   due before pickup or delivery.
                 </p>
               ) : (
@@ -88,6 +116,19 @@ function OrderConfirmedPage() {
             <p className="text-sm text-muted-foreground">
               Hang on a moment. You can safely leave this page — your payment is recorded either
               way, and Wendy will be in touch about your date.
+            </p>
+          )}
+
+          {missingAccess && (
+            <p className="text-sm text-muted-foreground">
+              This confirmation link is missing its security code or it has expired. If you paid by
+              card, your order is still recorded. Message Wendy on WhatsApp with your reference.
+            </p>
+          )}
+
+          {error && (
+            <p className="text-sm text-muted-foreground">
+              We could not check your payment status right now. Please refresh the page in a moment.
             </p>
           )}
 
