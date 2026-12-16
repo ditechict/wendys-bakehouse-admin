@@ -15,9 +15,7 @@ import {
   formatMoney,
   FALLBACK_SETTINGS,
 } from "@/lib/shop";
-import { placeOrder, previewCart, submitTransferProof, type PlaceOrderInput } from "@/lib/orders.functions";
-import type { SLIP_CONTENT_TYPES } from "@/lib/order-schemas";
-import { getBankDetails } from "@/lib/catalog.functions";
+import { placeOrder, previewCart, type PlaceOrderInput } from "@/lib/orders.functions";
 import { cardPaymentsEnabled, startCardPayment } from "@/lib/payments.functions";
 
 type PayMethod = "whatsapp" | "bank_transfer" | "card";
@@ -25,14 +23,6 @@ type PayMethod = "whatsapp" | "bank_transfer" | "card";
 const TITLE = "Checkout — Wendy's Bakehouse, Cakes in Toronto";
 const DESC =
   "Confirm your order over WhatsApp or by bank transfer, for collection in Etobicoke, Toronto.";
-
-const MAX_SLIP_BYTES = 5 * 1024 * 1024;
-const ALLOWED_SLIP_TYPES = [
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "image/heic",
-] as const;
 
 export const Route = createFileRoute("/checkout")({
   head: () => ({
@@ -55,15 +45,6 @@ function minDate() {
   return d.toISOString().slice(0, 10);
 }
 
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("Could not read that file."));
-    reader.readAsDataURL(file);
-  });
-}
-
 type Receipt = {
   reference: string;
   totalCents: number;
@@ -72,7 +53,6 @@ type Receipt = {
   method: PayMethod;
   waLink: string;
   slipUploaded: boolean;
-  orderAccessToken: string | null;
 };
 
 type SubmittedOrder = {
@@ -88,20 +68,27 @@ type SubmittedOrder = {
     line_total_cents: number;
     line_due_now_cents: number;
     deposit_percent: number | null;
+    deposit_cents: number | null;
     options: Record<string, string>;
+    design_specification?: {
+      mode: "build" | "recreate";
+      design_reference_slug?: string | undefined;
+      colour_specification?: string | undefined;
+      decoration_character?: string | undefined;
+      occasion_theme?: string | undefined;
+      design_description?: string | undefined;
+      reference_image_path?: string | undefined;
+    } | null;
   }[];
 };
 
 function CheckoutPage() {
   const { items, clear } = useCart();
   const submitOrder = useServerFn(placeOrder);
-  const submitProof = useServerFn(submitTransferProof);
   const payByCard = useServerFn(startCardPayment);
   const checkCard = useServerFn(cardPaymentsEnabled);
   const { data: catalog } = useQuery(catalogQueryOptions);
   const settings = catalog?.settings ?? FALLBACK_SETTINGS;
-  const fetchBank = useServerFn(getBankDetails);
-  const [bank, setBank] = useState<Awaited<ReturnType<typeof fetchBank>> | null>(null);
   const { data: cardState } = useQuery({
     queryKey: ["card-payments-enabled"],
     queryFn: () => checkCard({}),
@@ -110,9 +97,10 @@ function CheckoutPage() {
   const cardEnabled = cardState?.enabled === true;
 
   const [method, setMethod] = useState<PayMethod>("whatsapp");
+  const [paymentChoice, setPaymentChoice] = useState<"full" | "deposit">("deposit");
   const [busy, setBusy] = useState(false);
-  const [slip, setSlip] = useState<File | null>(null);
   const [policiesAccepted, setPoliciesAccepted] = useState(false);
+  const [showOptionalDetails, setShowOptionalDetails] = useState(false);
   const [done, setDone] = useState<Receipt | null>(null);
   const [form, setForm] = useState({
     customer_name: "",
@@ -123,12 +111,8 @@ function CheckoutPage() {
     fulfilment: "pickup" as "pickup" | "delivery",
     delivery_area: "",
     delivery_postal_code: "",
-    occasion: "",
     notes: "",
     allergies: "",
-    payer_name: "",
-    transfer_reference: "",
-    transfer_date: "",
   });
 
   const set = (k: keyof typeof form, v: string) => setForm((f) => ({ ...f, [k]: v }));
@@ -139,15 +123,17 @@ function CheckoutPage() {
     quantity: i.quantity,
     choices: i.choices ?? [],
     notes: i.notes,
+    design_specification: i.design_specification,
   }));
   const postal = form.delivery_postal_code.trim();
   const { data: quote, isFetching: quoting } = useQuery({
-    queryKey: ["checkout-total", cartRequest, form.fulfilment, postal],
+    queryKey: ["checkout-total", cartRequest, form.fulfilment, postal, paymentChoice],
     enabled: items.length > 0 && (form.fulfilment === "pickup" || postal.length >= 3),
     queryFn: () =>
       preview({
         data: {
           fulfilment: form.fulfilment,
+          payment_choice: paymentChoice,
           ...(postal ? { delivery_postal_code: postal } : {}),
           items: cartRequest,
         },
@@ -162,9 +148,21 @@ function CheckoutPage() {
         .join(", ");
       const deposit =
         line.payment_rule === "deposit"
-          ? `; ${line.deposit_percent != null ? `${line.deposit_percent}% ` : ""}deposit ${formatMoney(line.line_due_now_cents)} due now`
+          ? `; ${line.deposit_percent ?? 70}% deposit ${formatMoney(line.line_due_now_cents)} due now`
           : "";
-      return `• ${line.quantity} × ${line.name}${opts ? ` (${opts})` : ""} — ${formatMoney(line.line_total_cents)}${deposit}`;
+      const spec = line.design_specification;
+      const designDetails = spec
+        ? [
+            spec.mode === "recreate" ? "Recreate request" : "Build your cake",
+            spec.design_reference_slug ? `Reference: ${spec.design_reference_slug}` : "",
+            spec.colour_specification ? `Colours: ${spec.colour_specification}` : "",
+            spec.decoration_character ? `Character: ${spec.decoration_character}` : "",
+            spec.occasion_theme ? `Theme: ${spec.occasion_theme}` : "",
+            spec.design_description ? `Design description: ${spec.design_description}` : "",
+            spec.reference_image_path ? "Customer inspiration image attached (private admin access)." : "",
+          ].filter(Boolean).join("; ")
+        : "";
+      return `• ${line.quantity} × ${line.name}${opts ? ` (${opts})` : ""} — ${formatMoney(line.line_total_cents)}${deposit}${designDetails ? `\n  ${designDetails}` : ""}`;
     });
     const body = [
       `Hi Wendy, here is my order ${order.reference}.`,
@@ -177,7 +175,7 @@ function CheckoutPage() {
         ? `Balance due before pickup or delivery: ${formatMoney(order.balanceCents)}`
         : "No remaining balance after the due-now payment.",
       order.deliveryFeeCents > 0
-        ? `Delivery fee included: ${formatMoney(order.deliveryFeeCents)}`
+        ? `Delivery fee (paid in full): ${formatMoney(order.deliveryFeeCents)}`
         : "",
       `Name: ${form.customer_name}`,
       `Phone: ${form.phone}`,
@@ -185,7 +183,6 @@ function CheckoutPage() {
       form.fulfilment === "delivery"
         ? `Delivery to: ${form.delivery_area || "to confirm"}, ${form.delivery_postal_code}`
         : "Pickup in Etobicoke",
-      form.occasion ? `Occasion: ${form.occasion}` : "",
       form.notes ? `Notes: ${form.notes}` : "",
       form.allergies ? `Allergies: ${form.allergies}` : "",
     ]
@@ -203,11 +200,13 @@ function CheckoutPage() {
       return;
     }
 
-    if (method === "bank_transfer") {
-      if (slip && slip.size > MAX_SLIP_BYTES) {
-        toast.error("Payment slips must be smaller than 5MB.");
-        return;
-      }
+    if (!form.pickup_date) {
+      toast.error("Please choose the date you need your order.");
+      return;
+    }
+    if (form.fulfilment === "delivery" && (!form.delivery_area.trim() || !form.delivery_postal_code.trim())) {
+      toast.error("Enter your delivery address and postal code.");
+      return;
     }
 
     setBusy(true);
@@ -216,13 +215,14 @@ function CheckoutPage() {
         customer_name: form.customer_name,
         phone: form.phone,
         email: form.email || undefined,
-        pickup_date: form.pickup_date || undefined,
+        policies_accepted: policiesAccepted,
+        payment_choice: paymentChoice,
+        pickup_date: form.pickup_date,
         pickup_window: form.pickup_window,
         fulfilment: form.fulfilment,
         delivery_area: form.fulfilment === "delivery" ? form.delivery_area : undefined,
         delivery_postal_code:
           form.fulfilment === "delivery" ? form.delivery_postal_code.trim() : undefined,
-        occasion: form.occasion || undefined,
         notes: form.notes || undefined,
         allergies: form.allergies || undefined,
         items: items.map((i) => ({
@@ -230,6 +230,7 @@ function CheckoutPage() {
           quantity: i.quantity,
           choices: i.choices ?? [],
           notes: i.notes,
+          design_specification: i.design_specification,
         })),
       };
 
@@ -244,16 +245,19 @@ function CheckoutPage() {
       const payload: PlaceOrderInput = {
         ...core,
         checkout_method: method,
-        payer_name: method === "bank_transfer" ? form.payer_name : undefined,
-        transfer_reference:
-          method === "bank_transfer" ? form.transfer_reference || undefined : undefined,
-        transfer_date: method === "bank_transfer" ? form.transfer_date || undefined : undefined,
       };
-
 
       const result = await submitOrder({ data: payload });
 
       const waLink = buildWhatsAppLink(result);
+      if (method === "bank_transfer") {
+        if (!result.paymentAccess) throw new Error("Order saved, but the secure payment link could not be created. Please contact the bakery with your order reference.");
+        // Fragment keeps the access capability out of server logs and referrer headers.
+        const destination = `/pay-order?reference=${encodeURIComponent(result.reference)}#access=${encodeURIComponent(result.paymentAccess)}`;
+        clear();
+        window.location.assign(destination);
+        return;
+      }
       clear();
       setDone({
         reference: result.reference,
@@ -263,12 +267,7 @@ function CheckoutPage() {
         method,
         waLink,
         slipUploaded: result.slipUploaded,
-        orderAccessToken: result.orderAccessToken,
       });
-      if (method === "bank_transfer" && result.orderAccessToken) {
-        try { setBank(await fetchBank({ data: { token: result.orderAccessToken } })); }
-        catch { toast.error("Order saved. Contact Wendy for payment instructions."); }
-      }
       if (method === "whatsapp") window.open(waLink, "_blank", "noopener");
     } catch (error) {
       toast.error(
@@ -288,53 +287,6 @@ function CheckoutPage() {
           lead="Your date is held once your payment is confirmed. Here is what happens next."
         />
         <Section>
-          {done.method === "bank_transfer" && (
-            <div className="mb-6 rounded-lg border p-5">
-              <h2 className="font-semibold">Bank transfer for order {done.reference}</h2>
-              {bank ? <div className="mt-3 space-y-1 text-sm"><p>{bank.bank_account_name}</p><p>{bank.bank_name}</p><p>Account {bank.bank_account_number}</p><p>{bank.bank_note}</p></div> : <p className="mt-2 text-sm">Payment details unavailable. Contact Wendy and quote your order reference.</p>}
-              <p className="mt-3 text-sm">Your order remains unpaid until the transfer is verified.</p>
-              {done.orderAccessToken && (
-                <form className="mt-4 space-y-3" onSubmit={async (event) => {
-                  event.preventDefault();
-                  if (!slip || busy) { toast.error("Upload your transfer receipt."); return; }
-                  setBusy(true);
-                  try {
-                    await submitProof({ data: {
-                      token: done.orderAccessToken!,
-                      payer_name: form.payer_name,
-                      transfer_reference: form.transfer_reference || undefined,
-                      transfer_date: form.transfer_date || undefined,
-                      slip: {
-                        filename: slip.name,
-                        content_type: slip.type as (typeof SLIP_CONTENT_TYPES)[number],
-                        data_base64: await readFileAsBase64(slip),
-                      },
-                    } });
-                    setDone((previous) => previous ? { ...previous, slipUploaded: true } : previous);
-                    toast.success("Receipt submitted for verification.");
-                  } catch (error) {
-                    toast.error(error instanceof Error ? error.message : "Could not submit receipt.");
-                  } finally { setBusy(false); }
-                }}>
-                  <p className="text-sm">Upload your receipt after making the transfer.</p>
-                  <label className="block text-sm" htmlFor="post-order-slip">Upload receipt image (JPG, PNG, WebP or HEIC)</label>
-                  <p className="text-sm text-muted-foreground">Image receipts are accepted. Verification of image files may take a little extra time before payment confirmation.</p>
-                  <input id="post-order-slip" type="file" accept={ALLOWED_SLIP_TYPES.join(",")}
-                    onChange={(event) => {
-                      const file = event.target.files?.[0] ?? null;
-                      if (file && (file.size > MAX_SLIP_BYTES || !ALLOWED_SLIP_TYPES.includes(file.type as never))) {
-                        toast.error("Choose a JPG, PNG, WebP or HEIC image under 5MB."); return;
-                      }
-                      setSlip(file);
-                    }} />
-                  <button type="submit" disabled={busy || done.slipUploaded}
-                    className="rounded-sm bg-primary px-4 py-2 text-sm text-primary-foreground">
-                    {done.slipUploaded ? "Receipt submitted" : busy ? "Submitting…" : "Submit receipt for verification"}
-                  </button>
-                </form>
-              )}
-            </div>
-          )}
           <ol className="max-w-[70ch] space-y-6">
             <li className="border-t border-border pt-5">
               <h2 className="font-display text-xl">
@@ -410,8 +362,8 @@ function CheckoutPage() {
     <>
       <PageHeader
         eyebrow="Checkout"
-        title="Your details, then how you'd like to pay."
-        lead="Confirm over WhatsApp with an itemised receipt, or pay by bank transfer and upload your slip."
+        title="Just a few details to finish."
+        lead="Your selections are saved. Confirm your details and fulfilment date, then choose your payment amount."
       />
 
       <Section>
@@ -441,7 +393,7 @@ function CheckoutPage() {
             </div>
 
             <div className="space-y-2">
-              <Label htmlFor="email">Email (optional)</Label>
+              <Label htmlFor="email">Email (optional, for order updates)</Label>
               <Input
                 id="email"
                 type="email"
@@ -451,30 +403,19 @@ function CheckoutPage() {
               />
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
+            <div className="grid gap-4">
               <div className="space-y-2">
-                <Label htmlFor="date">Date you need it</Label>
+                <Label htmlFor="date">Date you need it *</Label>
                 <Input
                   id="date"
+                  required
                   type="date"
                   min={minDate()}
                   value={form.pickup_date}
                   onChange={(e) => set("pickup_date", e.target.value)}
                 />
               </div>
-              <div className="space-y-2">
-                <Label htmlFor="window">Preferred window</Label>
-                <select
-                  id="window"
-                  value={form.pickup_window}
-                  onChange={(e) => set("pickup_window", e.target.value)}
-                  className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
-                >
-                  {["Morning", "Afternoon", "Evening", "Flexible"].map((w) => (
-                    <option key={w}>{w}</option>
-                  ))}
-                </select>
-              </div>
+
             </div>
 
             <fieldset className="space-y-2">
@@ -508,6 +449,7 @@ function CheckoutPage() {
                   <Label htmlFor="postal">Postal code</Label>
                   <Input
                     id="postal"
+                    required
                     maxLength={12}
                     placeholder="M9C 1A1"
                     value={form.delivery_postal_code}
@@ -518,6 +460,7 @@ function CheckoutPage() {
                   <Label htmlFor="area">Street address</Label>
                   <Input
                     id="area"
+                    required
                     maxLength={160}
                     value={form.delivery_area}
                     onChange={(e) => set("delivery_area", e.target.value)}
@@ -526,35 +469,94 @@ function CheckoutPage() {
               </div>
             )}
 
-            <div className="space-y-2">
-              <Label htmlFor="occasion">Occasion (optional)</Label>
-              <Input
-                id="occasion"
-                maxLength={80}
-                value={form.occasion}
-                onChange={(e) => set("occasion", e.target.value)}
-              />
+            <div className="rounded-xl border border-border p-4">
+              <button
+                type="button"
+                aria-expanded={showOptionalDetails}
+                aria-controls="checkout-optional-details"
+                onClick={() => setShowOptionalDetails((open) => !open)}
+                className="w-full text-left text-sm font-semibold"
+              >
+                {showOptionalDetails ? "− Hide optional details" : "+ Add special instructions or allergy information (optional)"}
+              </button>
+              {showOptionalDetails && (
+                <div id="checkout-optional-details" className="mt-4 space-y-4">
+                  <div className="space-y-2">
+                    <Label htmlFor="window">Preferred time (optional)</Label>
+                    <select
+                      id="window"
+                      value={form.pickup_window}
+                      onChange={(e) => set("pickup_window", e.target.value)}
+                      className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+                    >
+                      {["Flexible", "Morning", "Afternoon", "Evening"].map((w) => (
+                        <option key={w}>{w}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="notes">Special instructions (optional)</Label>
+                    <Textarea
+                      id="notes"
+                      maxLength={1000}
+                      placeholder="Only if there is something else we should know"
+                      value={form.notes}
+                      onChange={(e) => set("notes", e.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="allergies">Allergy information (optional)</Label>
+                    <Input
+                      id="allergies"
+                      maxLength={500}
+                      value={form.allergies}
+                      onChange={(e) => set("allergies", e.target.value)}
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      Please tell us about allergies before ordering. We cannot guarantee an allergen-free kitchen.
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
 
-            <div className="space-y-2">
-              <Label htmlFor="notes">Design notes (optional)</Label>
-              <Textarea
-                id="notes"
-                maxLength={1000}
-                value={form.notes}
-                onChange={(e) => set("notes", e.target.value)}
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="allergies">Allergies (optional)</Label>
-              <Input
-                id="allergies"
-                maxLength={500}
-                value={form.allergies}
-                onChange={(e) => set("allergies", e.target.value)}
-              />
-            </div>
+            {items.length > 0 && (
+              <fieldset className="space-y-3 rounded-[1.5rem] border border-border bg-card p-5">
+                <legend className="eyebrow px-1 text-muted-foreground">How much would you like to pay now?</legend>
+                <label className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${paymentChoice === "deposit" ? "border-primary bg-secondary" : "border-border"}`}>
+                  <input
+                    type="radio"
+                    name="payment-choice"
+                    value="deposit"
+                    checked={paymentChoice === "deposit"}
+                    onChange={() => setPaymentChoice("deposit")}
+                    className="mt-1 accent-primary"
+                  />
+                  <span>
+                    <span className="block font-semibold">Pay a 70% deposit</span>
+                    <span className="block text-sm text-muted-foreground">
+                      Pay 70% of all products now. Delivery is charged in full at checkout. The remaining 30% of product costs is due before pickup or delivery.
+                    </span>
+                  </span>
+                </label>
+                <label className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${paymentChoice === "full" ? "border-primary bg-secondary" : "border-border"}`}>
+                  <input
+                    type="radio"
+                    name="payment-choice"
+                    value="full"
+                    checked={paymentChoice === "full"}
+                    onChange={() => setPaymentChoice("full")}
+                    className="mt-1 accent-primary"
+                  />
+                  <span>
+                    <span className="block font-semibold">Pay in full</span>
+                    <span className="block text-sm text-muted-foreground">
+                      Pay the complete order total now, including custom cake options and delivery.
+                    </span>
+                  </span>
+                </label>
+              </fieldset>
+            )}
 
             <div className="rounded-[1.5rem] border border-border bg-card p-5">
               <h2 className="eyebrow text-muted-foreground">How you&rsquo;d like to pay</h2>
@@ -605,36 +607,12 @@ function CheckoutPage() {
                 </TabsContent>
 
                 <TabsContent value="bank_transfer" className="mt-5 space-y-4">
-                  <p className="rounded-lg bg-secondary p-4 text-sm">Bank account details will appear only after your order is saved.</p>
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <div className="space-y-2">
-                      <Label htmlFor="payer">Name on the transfer</Label>
-                      <Input
-                        id="payer"
-                        maxLength={100}
-                        value={form.payer_name}
-                        onChange={(e) => set("payer_name", e.target.value)}
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="tref">Transfer reference</Label>
-                      <Input
-                        id="tref"
-                        maxLength={80}
-                        value={form.transfer_reference}
-                        onChange={(e) => set("transfer_reference", e.target.value)}
-                      />
-                    </div>
-                  </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="tdate">Date sent</Label>
-                    <Input
-                      id="tdate"
-                      type="date"
-                      value={form.transfer_date}
-                      onChange={(e) => set("transfer_date", e.target.value)}
-                    />
-                  </div>
+                  <p className="text-sm text-muted-foreground">
+                    Submit your order to continue to the secure payment page. The bank account
+                    details and receipt upload are shown only after your order has been saved. Your
+                    payment link has a three-hour window, so save it before leaving the page. If it
+                    expires before your payment is submitted, contact Wendy to request a fresh link.
+                  </p>
                 </TabsContent>
               </Tabs>
             </div>
@@ -651,8 +629,10 @@ function CheckoutPage() {
               <div>
                 <Label htmlFor="policies-accepted">I accept the ordering policies.</Label>
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                  Custom cakes require the deposit shown in your order, balances are due before
-                  pickup or delivery, and a date is held only after payment is confirmed. Read the
+                  Custom cakes require at least two weeks&rsquo; notice. All products use the 70% deposit policy, with delivery collected in full.
+                  or full payment at checkout. Paid options are included in the total; any remaining balance is due before pickup or delivery. Delivery is
+                  $30 in Etobicoke or $35 across the GTA zones. Changes and cancellations follow
+                  the visible terms below. Payments are non-refundable once confirmed. Read the
                   full{" "}
                   <Link
                     to="/policies"
@@ -743,7 +723,7 @@ function CheckoutPage() {
               )}
               <button
                 type="submit"
-                disabled={busy || !totals}
+                disabled={busy || !totals || !form.pickup_date || (form.fulfilment === "delivery" && (!form.delivery_area.trim() || !form.delivery_postal_code.trim()))}
                 className="mt-6 w-full rounded-sm bg-primary px-5 py-3 text-sm font-semibold text-primary-foreground disabled:opacity-60"
               >
                 {busy
@@ -754,12 +734,12 @@ function CheckoutPage() {
                     ? `Pay ${totals ? formatMoney(totals.due_now_cents) : "by card"} securely`
                     : method === "whatsapp"
                       ? "Place order & chat"
-                      : "Place order & continue to payment"}
+                      : "Submit order & continue to payment"}
               </button>
               <p className="mt-3 text-xs text-muted-foreground">
                 {method === "card"
                   ? "Card orders are marked paid automatically once Stripe confirms the charge."
-                  : "Orders stay unpaid until Wendy verifies the payment."}
+                  : "Orders stay unpaid until Wendy verifies the payment. Any remaining balance must be paid before pickup or delivery."}
               </p>
             </div>
           </aside>
