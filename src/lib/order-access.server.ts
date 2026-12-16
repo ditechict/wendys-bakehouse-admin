@@ -1,42 +1,76 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
-const TTL_MS = 24 * 60 * 60 * 1000;
-
-/** Server-only bearer capability, issued only after the order RPC succeeds. */
+/**
+ * A payment link is an unguessable bearer capability issued only after an
+ * order has been committed. Never send the signing key to the browser.
+ *
+ * A dedicated ORDER_PAYMENT_ACCESS_SECRET is recommended. The existing
+ * server-only Supabase service key provides a safe fallback for deployments
+ * that have not configured a separate secret yet.
+ */
 function signingKey(): string {
-  const secret = process.env["ORDER_ACCESS_SECRET"];
-  if (!secret || secret.length < 32) throw new Error("Order access is not configured.");
-  return secret;
+  const key = process.env["ORDER_PAYMENT_ACCESS_SECRET"] || process.env["SUPABASE_SERVICE_ROLE_KEY"];
+  if (!key || key.length < 24) throw new Error("Payment access is not configured.");
+  return key;
 }
 
-export function assertOrderAccessConfigured(): void {
-  signingKey();
+function sign(message: string): string {
+  return createHmac("sha256", signingKey()).update(message).digest("hex");
 }
 
-export function issueOrderAccess(orderId: string): string {
-  const payload = Buffer.from(JSON.stringify({
-    id: orderId, exp: Date.now() + TTL_MS, nonce: randomBytes(16).toString("hex"),
-  })).toString("base64url");
-  const signature = createHmac("sha256", signingKey()).update(payload).digest("base64url");
-  return payload + "." + signature;
+function verify(expectedHex: string, supplied: string, expiresAt: string): boolean {
+  if (!/^[a-f0-9]{64}$/.test(supplied) || !Number.isFinite(Date.parse(expiresAt))) return false;
+  const expected = Buffer.from(expectedHex, "hex");
+  const actual = Buffer.from(supplied, "hex");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-export function verifyOrderAccess(token: string): string | null {
-  if (token.length > 1024 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)) return null;
-  const [payload, signature] = token.split(".");
-  if (!payload || !signature) return null;
-  const expected = createHmac("sha256", signingKey()).update(payload).digest();
-  const supplied = Buffer.from(signature, "base64url");
-  if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return null;
-  try {
-    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
-      id?: unknown; exp?: unknown;
-    };
-    if (typeof decoded.id !== "string" || !/^[0-9a-f-]{36}$/i.test(decoded.id)) return null;
-    if (typeof decoded.exp !== "number" || decoded.exp <= Date.now() ||
-        decoded.exp > Date.now() + TTL_MS) return null;
-    return decoded.id;
-  } catch {
-    return null;
-  }
+/** Bank-transfer payment-page capability. Bound to the order's expiry field. */
+export function issueOrderPaymentAccess(id: string, reference: string, expiresAt: string): string {
+  return sign(`wendys:bank-transfer:v2:${id}:${reference}:${expiresAt}`);
+}
+
+export function verifyOrderPaymentAccess(
+  id: string,
+  reference: string,
+  supplied: string,
+  expiresAt: string,
+): boolean {
+  if (!Number.isFinite(Date.parse(expiresAt))) return false;
+  return verify(issueOrderPaymentAccess(id, reference, expiresAt), supplied, expiresAt);
+}
+
+/** Lifetime of the token placed in the card confirmation link fragment. */
+export const ORDER_STATE_ACCESS_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Short-lived capability for the card confirmation page. The token lives in
+ * the URL fragment, so it is never sent to the server in a request URL or to
+ * third-party referrers. Its purpose is separate from the bank-transfer token.
+ */
+export function issueOrderStateAccess(id: string, reference: string, expiresAt: string): string {
+  return sign(`wendys:order-state:v1:${id}:${reference}:${expiresAt}`);
+}
+
+export function verifyOrderStateAccess(
+  id: string,
+  reference: string,
+  supplied: string,
+  expiresAt: string,
+): boolean {
+  if (!Number.isFinite(Date.parse(expiresAt))) return false;
+  return verify(issueOrderStateAccess(id, reference, expiresAt), supplied, expiresAt);
+}
+
+/** Build a confirmation URL with the capability kept in the URL fragment. */
+export function buildOrderConfirmedUrl(
+  origin: string,
+  reference: string,
+  access: string,
+  expiresAt: string,
+): string {
+  const url = new URL("/order-confirmed", origin);
+  url.searchParams.set("ref", reference);
+  url.hash = new URLSearchParams({ access, expires: expiresAt }).toString();
+  return url.toString();
 }
