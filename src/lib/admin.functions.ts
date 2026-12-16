@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { getRequest } from "@tanstack/react-start/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { AppDatabase } from "@/lib/database.types";
@@ -34,6 +35,51 @@ async function assertAdmin(context: Ctx) {
 async function admin() {
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
   return supabaseAdmin as unknown as SupabaseClient<AppDatabase>;
+}
+
+async function expirePendingBalanceCardSessions(
+  db: SupabaseClient<AppDatabase>,
+  orderId: string,
+): Promise<void> {
+  const { data: pending, error } = await db
+    .from("order_payments")
+    .select("id, stripe_session_id, amount_cents")
+    .eq("order_id", orderId)
+    .eq("provider", "stripe")
+    .eq("payment_status", "pending");
+  if (error) throw new Error(error.message);
+  if (!pending?.length) return;
+  const creating = pending.filter((payment) => !payment.stripe_session_id);
+  for (const payment of creating) {
+    const { error: reservationError } = await db
+      .from("order_payments")
+      .update({ payment_status: "failed" })
+      .eq("id", payment.id)
+      .eq("payment_status", "pending");
+    if (reservationError) throw new Error(reservationError.message);
+  }
+  const openSessions = pending.filter((payment) => payment.stripe_session_id);
+  if (!openSessions.length) return;
+  const secret = process.env["STRIPE_SECRET_KEY"];
+  if (!secret) throw new Error("Cannot safely reconcile an open Stripe balance session.");
+  const { default: Stripe } = await import("stripe");
+  const stripe = new Stripe(secret, { httpClient: Stripe.createFetchHttpClient() });
+  for (const payment of openSessions) {
+    if (!payment.stripe_session_id) continue;
+    const session = await stripe.checkout.sessions.retrieve(payment.stripe_session_id);
+    if (session.status === "complete" && session.payment_status === "paid") {
+      throw new Error("A Stripe balance payment has completed. Refresh the order and wait for its webhook before recording another payment.");
+    }
+    if (session.status === "open") {
+      await stripe.checkout.sessions.expire(session.id);
+    }
+    const { error: markError } = await db
+      .from("order_payments")
+      .update({ payment_status: "failed" })
+      .eq("id", payment.id)
+      .eq("payment_status", "pending");
+    if (markError) throw new Error(markError.message);
+  }
 }
 
 async function deleteUnreferencedProductImage(
@@ -103,7 +149,7 @@ export const adminDashboard = createServerFn({ method: "GET" })
       db
         .from("orders")
         .select(
-          "id, reference, customer_name, created_at, pickup_date, fulfilment, status, payment_status, due_now_cents",
+          "id, reference, customer_name, created_at, pickup_date, fulfilment, status, payment_status, due_now_cents, balance_cents, amount_paid_cents, total_cents",
         )
         .order("created_at", { ascending: false })
         .limit(500),
@@ -117,6 +163,7 @@ export const adminDashboard = createServerFn({ method: "GET" })
     const counts = {
       today: orders.filter((o) => o.created_at.slice(0, 10) === today).length,
       pendingVerification: live.filter((o) => o.payment_status === "pending_verification").length,
+      partiallyPaid: live.filter((o) => o.payment_status === "partially_paid").length,
       needsAttention: live.filter((o) => o.status === "new").length,
       baking: live.filter((o) => o.status === "baking").length,
       ready: live.filter((o) => o.status === "ready").length,
@@ -130,11 +177,10 @@ export const adminDashboard = createServerFn({ method: "GET" })
 
     const dueCents = live
       .filter((o) => o.payment_status !== "paid" && o.payment_status !== "refunded")
-      .reduce((sum, o) => sum + (o.due_now_cents ?? 0), 0);
+      .reduce((sum, o) => sum + Math.max(0, (o.total_cents ?? 0) - (o.amount_paid_cents ?? 0)), 0);
 
     const collectedCents = live
-      .filter((o) => o.payment_status === "paid")
-      .reduce((sum, o) => sum + (o.due_now_cents ?? 0), 0);
+      .reduce((sum, o) => sum + (o.amount_paid_cents ?? 0), 0);
 
     const tally = new Map<string, number>();
     for (const row of itemsRes.data ?? []) {
@@ -157,6 +203,20 @@ export const adminDashboard = createServerFn({ method: "GET" })
         .sort((a, b) => (a.pickup_date ?? "").localeCompare(b.pickup_date ?? ""))
         .slice(0, 8),
     };
+  });
+
+/** Short-lived signed URL for a private customer cake inspiration image. */
+export const adminCakeReferenceUrl = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) => z.object({ path: z.string().regex(/^[a-f0-9-]{36}\.(?:jpg|png|webp|heic)$/i) }).parse(data))
+  .handler(async ({ data, context }) => {
+    await assertStaff(context);
+    const db = await admin();
+    const { data: signed, error } = await db.storage
+      .from("customer-design-references")
+      .createSignedUrl(data.path, 60 * 10);
+    if (error || !signed) throw new Error("Could not open that cake inspiration image.");
+    return { url: signed.signedUrl };
   });
 
 /** Short-lived signed URL for a payment slip. */
@@ -190,15 +250,19 @@ export const adminUpdateOrder = createServerFn({ method: "POST" })
 
     const { data: current, error: readError } = await db
       .from("orders")
-      .select("status, payment_status, payment_provider, stripe_session_id, slip_path, checkout_method")
+      .select("status, payment_status, payment_provider, stripe_session_id, slip_path, due_now_cents, balance_cents, amount_paid_cents, transfer_reference, payment_reference")
       .eq("id", data.id)
       .single();
     if (readError || !current) throw new Error("That order no longer exists.");
 
-    const patch: { status?: string; payment_status?: string } = {};
+    const patch: { status?: string; payment_status?: string; slip_path?: string | null } = {};
+    const rejectedSlipPath = current.slip_path;
     const stripeManaged =
       current.payment_provider === "stripe" || current.stripe_session_id != null;
     if (data.status && data.status !== current.status) {
+      if (data.status === "confirmed" && !["paid", "partially_paid"].includes(current.payment_status)) {
+        throw new Error("Confirm the required payment before confirming this order.");
+      }
       if (stripeManaged && current.payment_status === "pending") {
         throw new Error(
           "Wait for Stripe to finish or expire this payment before changing the order.",
@@ -213,16 +277,27 @@ export const adminUpdateOrder = createServerFn({ method: "POST" })
       if (stripeManaged) {
         throw new Error("Stripe payment status is updated automatically by its webhook.");
       }
-      if (data.payment_status === "paid" && current.checkout_method === "bank_transfer" &&
-          (current.payment_status !== "pending_verification" || !current.slip_path)) {
-        throw new Error("Bank transfers require uploaded evidence and pending verification before approval.");
+      if (data.payment_status === "partially_paid") {
+        throw new Error("Record the actual payment amount; payment status is calculated from the payment ledger.");
       }
       if (!nextPaymentStatuses(current.payment_status).includes(data.payment_status)) {
         throw new Error(
           `Payment cannot go from ${current.payment_status} to ${data.payment_status}.`,
         );
       }
-      patch.payment_status = data.payment_status;
+      if (data.payment_status === "paid") {
+        throw new Error("Record the actual received amount in the payment ledger; do not change the payment status manually.");
+      } else if (data.payment_status === "refunded") {
+        throw new Error("Use the payment provider's refund process and reconcile its refund event; do not mark refunds manually.");
+      } else {
+        patch.payment_status =
+          data.payment_status === "not_paid" && current.amount_paid_cents > 0
+            ? "partially_paid"
+            : data.payment_status;
+      }
+      if (current.payment_status === "pending_verification" && data.payment_status === "not_paid") {
+        patch.slip_path = null;
+      }
     }
     if (Object.keys(patch).length === 0) return { ok: true };
 
@@ -236,7 +311,247 @@ export const adminUpdateOrder = createServerFn({ method: "POST" })
       .maybeSingle();
     if (error) throw new Error(error.message);
     if (!updated) throw new Error("That order changed. Refresh it before trying again.");
+    if (patch.slip_path === null && rejectedSlipPath) {
+      const { error: removeError } = await db.storage.from("payment-slips").remove([rejectedSlipPath]);
+      if (removeError) {
+        // The order is already reset and the old slip remains private; log for later cleanup.
+        console.error("Rejected payment slip cleanup failed", { orderId: data.id });
+      }
+    }
     return { ok: true };
+  });
+
+/** Staff-only record of a verified instalment or outstanding balance payment. */
+export const adminRecordOrderPayment = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: unknown) => z.object({
+    id: z.string().uuid(),
+    amount_cents: z.number().int().positive().max(10_000_000),
+    provider: z.enum(["bank_transfer", "manual", "cash"]),
+    provider_reference: z.string().trim().min(1).max(120),
+  }).parse(input))
+  .handler(async ({ data, context }) => {
+    await assertStaff(context);
+    const db = await admin();
+    const { data: current, error } = await db
+      .from("orders")
+      .select("id, status, payment_status, amount_paid_cents, balance_cents, total_cents, due_now_cents, slip_path")
+      .eq("id", data.id)
+      .single();
+    if (error || !current) throw new Error("That order no longer exists.");
+    if (current.status === "cancelled" || ["refunded", "paid"].includes(current.payment_status)) {
+      throw new Error("This order cannot accept another payment.");
+    }
+    if (current.payment_status === "pending") {
+      throw new Error("Wait for the Stripe payment to finish before recording another instalment.");
+    }
+    await expirePendingBalanceCardSessions(db, data.id);
+    const outstanding = Math.max(0, current.total_cents - current.amount_paid_cents);
+    if (data.amount_cents > outstanding) {
+      throw new Error("The payment amount exceeds the outstanding order total.");
+    }
+    if (current.amount_paid_cents === 0 && data.amount_cents < current.due_now_cents) {
+      throw new Error("The initial payment must cover the complete 70% merchandise deposit and delivery fee.");
+    }
+    const idempotencyKey = "admin-record:" + data.id + ":" + data.provider + ":" + data.provider_reference.trim().toLowerCase();
+    const { data: result, error: paymentError } = await db.rpc("record_order_payment", {
+      _order_id: data.id,
+      _amount_cents: data.amount_cents,
+      _provider: data.provider,
+      _idempotency_key: idempotencyKey,
+      _provider_reference: data.provider_reference.trim(),
+      _metadata: { source: "admin-recorded-payment", slip_path: current.payment_status === "pending_verification" ? current.slip_path : null },
+    });
+    if (paymentError) throw new Error(paymentError.message);
+    if (current.payment_status === "pending_verification") {
+      const { error: resetSlipError } = await db.from("orders").update({ slip_path: null }).eq("id", data.id);
+      if (resetSlipError) throw new Error(resetSlipError.message);
+    }
+    return { ok: true as const, result };
+  });
+/**
+ * Staff-only recovery path: issue a fresh three-hour payment capability for an
+ * unpaid bank-transfer order after a lost/expired link or a rejected receipt.
+ */
+export const adminRenewTransferPaymentLink = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) => z.object({ id: z.string().uuid() }).parse(data))
+  .handler(async ({ data, context }) => {
+    await assertStaff(context);
+    const db = await admin();
+    const { data: current, error: readError } = await db
+      .from("orders")
+      .select("id, reference, checkout_method, payment_status, status, slip_path, balance_cents, total_cents, amount_paid_cents")
+      .eq("id", data.id)
+      .single();
+    if (readError || !current) throw new Error("That order no longer exists.");
+    if (current.checkout_method !== "bank_transfer" || !["not_paid", "partially_paid"].includes(current.payment_status) ||
+        current.status === "cancelled" || current.slip_path || current.total_cents <= current.amount_paid_cents) {
+      throw new Error("Only an unpaid or partially paid bank-transfer order without a pending receipt can receive a new payment link.");
+    }
+
+    const expiresAt = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString();
+    const { data: updated, error: updateError } = await db
+      .from("orders")
+      .update({ payment_link_expires_at: expiresAt })
+      .eq("id", data.id)
+      .eq("checkout_method", "bank_transfer")
+      .eq("payment_status", current.payment_status)
+      .eq("status", current.status)
+      .is("slip_path", null)
+      .select("id, reference, payment_link_expires_at")
+      .maybeSingle();
+    if (updateError || !updated?.payment_link_expires_at) {
+      throw new Error("The order changed and its payment link could not be renewed. Refresh and try again.");
+    }
+
+    const { issueOrderPaymentAccess } = await import("@/lib/order-access.server");
+    const access = issueOrderPaymentAccess(updated.id, updated.reference, updated.payment_link_expires_at);
+    const origin = new URL(getRequest().url).origin;
+    const url = new URL("/pay-order", origin);
+    url.searchParams.set("reference", updated.reference);
+    url.hash = new URLSearchParams({ access }).toString();
+    return { url: url.toString(), expiresAt: updated.payment_link_expires_at };
+  });
+
+/** Staff-only Stripe checkout link for the currently outstanding order balance. */
+export const adminCreateBalanceStripeLink = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: unknown) => z.object({ id: z.string().uuid() }).parse(input))
+  .handler(async ({ data, context }) => {
+    await assertStaff(context);
+    const db = await admin();
+    const { data: order, error } = await db
+      .from("orders")
+      .select("id, reference, email, total_cents, amount_paid_cents, balance_cents, payment_status, status")
+      .eq("id", data.id)
+      .single();
+    if (error || !order) throw new Error("That order no longer exists.");
+    if (order.status === "cancelled" || order.payment_status !== "partially_paid" || order.balance_cents <= 0) {
+      throw new Error("Only a partially paid order with an outstanding balance can receive a balance link.");
+    }
+
+    const { data: pending, error: pendingError } = await db
+      .from("order_payments")
+      .select("id, stripe_session_id, amount_cents, created_at")
+      .eq("order_id", order.id)
+      .eq("provider", "stripe")
+      .eq("payment_status", "pending")
+      .limit(1)
+      .maybeSingle();
+    if (pendingError) throw new Error(pendingError.message);
+    const secret = process.env["STRIPE_SECRET_KEY"];
+    if (!secret) throw new Error("Card payments are not configured.");
+    const { default: Stripe } = await import("stripe");
+    const stripe = new Stripe(secret, { httpClient: Stripe.createFetchHttpClient() });
+
+    if (pending) {
+      if (!pending.stripe_session_id) {
+        const staleBefore = Date.now() - 5 * 60 * 1000;
+        const stale = Date.parse(pending.created_at) < staleBefore;
+        if (!stale) {
+          throw new Error("A balance payment link is already being prepared. Refresh the order before trying again.");
+        }
+        // Recover a reservation left behind when a server stopped between the
+        // ledger insert and saving its Stripe session id.
+        const { data: recovered, error: recoverError } = await db
+          .from("order_payments")
+          .update({ payment_status: "failed" })
+          .eq("id", pending.id)
+          .eq("payment_status", "pending")
+          .is("stripe_session_id", null)
+          .select("id")
+          .maybeSingle();
+        if (recoverError) throw new Error(recoverError.message);
+        if (!recovered) {
+          throw new Error("A balance payment link is already being prepared. Refresh the order before trying again.");
+        }
+      } else {
+        const existing = await stripe.checkout.sessions.retrieve(pending.stripe_session_id);
+        if (existing.status === "open" && existing.url && pending.amount_cents === order.balance_cents) {
+          return { url: existing.url, amountCents: order.balance_cents };
+        }
+        if (existing.status === "complete" && existing.payment_status === "paid") {
+          throw new Error("A balance payment is completing. Refresh the order and wait for its webhook before creating another link.");
+        }
+        await db.from("order_payments")
+          .update({ payment_status: "failed" })
+          .eq("id", pending.id)
+          .eq("payment_status", "pending");
+      }
+    }
+
+    // Reserve a ledger row before contacting Stripe. A concurrent admin request
+    // sees this pending row and cannot create a second live balance session.
+    const idempotencyKey = "balance-session:" + order.id + ":" + order.amount_paid_cents + ":" + crypto.randomUUID();
+    const { data: reservation, error: reserveError } = await db
+      .from("order_payments")
+      .insert({
+        order_id: order.id,
+        amount_cents: order.balance_cents,
+        provider: "stripe",
+        payment_status: "pending",
+        idempotency_key: idempotencyKey,
+        metadata: { payment_stage: "balance", order_reference: order.reference },
+      })
+      .select("id")
+      .single();
+    if (reserveError || !reservation) {
+      throw new Error("A balance payment is already being prepared. Refresh the order before trying again.");
+    }
+
+    const origin = new URL(getRequest().url).origin;
+    const { issueOrderStateAccess, buildOrderConfirmedUrl, ORDER_STATE_ACCESS_TTL_MS } =
+      await import("@/lib/order-access.server");
+    const stateExpiresAt = new Date(Date.now() + ORDER_STATE_ACCESS_TTL_MS).toISOString();
+    const stateAccess = issueOrderStateAccess(order.id, order.reference, stateExpiresAt);
+    let session: import("stripe").Stripe.Checkout.Session;
+    try {
+      session = await stripe.checkout.sessions.create({
+        mode: "payment",
+        payment_method_types: ["card"],
+        ...(order.email ? { customer_email: order.email } : {}),
+        line_items: [{
+          quantity: 1,
+          price_data: {
+            currency: "cad",
+            unit_amount: order.balance_cents,
+            product_data: { name: "Outstanding balance — " + order.reference },
+          },
+        }],
+        metadata: { order_id: order.id, order_reference: order.reference, payment_stage: "balance" },
+        payment_intent_data: { metadata: { order_id: order.id, order_reference: order.reference, payment_stage: "balance" } },
+        success_url: buildOrderConfirmedUrl(origin, order.reference, stateAccess, stateExpiresAt),
+        cancel_url: origin + "/menu",
+      }, { idempotencyKey });
+    } catch (createError) {
+      await db.from("order_payments")
+        .update({ payment_status: "failed" })
+        .eq("id", reservation.id)
+        .eq("payment_status", "pending");
+      console.error("balance Stripe session creation failed", { orderId: order.id, createError });
+      throw new Error("Could not create the balance payment link.");
+    }
+    if (!session.url) {
+      await db.from("order_payments").update({ payment_status: "failed" }).eq("id", reservation.id);
+      throw new Error("Stripe did not return a checkout URL.");
+    }
+
+    const { data: linked, error: linkError } = await db
+      .from("order_payments")
+      .update({ stripe_session_id: session.id })
+      .eq("id", reservation.id)
+      .eq("payment_status", "pending")
+      .select("id")
+      .maybeSingle();
+    if (linkError || !linked) {
+      try { await stripe.checkout.sessions.expire(session.id); } catch (expireError) {
+        console.error("balance Stripe session cleanup failed", { orderId: order.id, expireError });
+      }
+      await db.from("order_payments").update({ payment_status: "failed" }).eq("id", reservation.id);
+      throw new Error("Could not safely save the balance payment session. No link was issued.");
+    }
+    return { url: session.url, amountCents: order.balance_cents };
   });
 
 /** Full product list, including unavailable and archived items. */
@@ -324,6 +639,9 @@ export const adminSaveProduct = createServerFn({ method: "POST" })
         throw new Error("Keep the main custom-cake web address unchanged.");
       if (data.payment_rule !== "deposit") {
         throw new Error("The custom celebration cake must use a percentage deposit.");
+      }
+      if (data.deposit_percent !== 70) {
+        throw new Error("The custom celebration cake must use a fixed 70 percent deposit.");
       }
       if (!data.category_id || !isCustomCakeCategory(data.category_id)) {
         throw new Error("The custom celebration cake must stay in the Custom cakes collection.");
@@ -635,6 +953,13 @@ export const adminSaveSettings = createServerFn({ method: "POST" })
     await assertAdmin(context);
     const db = await admin();
     const { id, delivery_distance_bands, ...rest } = data;
+    if (data.delivery_mode === "distance" && !data.delivery_origin_postal_code?.trim()) {
+      throw new Error("Enter the bakery's actual origin postal code before enabling distance-based delivery.");
+    }
+    if (data.delivery_mode === "distance" && (!delivery_distance_bands.length ||
+      delivery_distance_bands.some((band) => band.max_km <= 0 || band.fee_cents <= 0))) {
+      throw new Error("Distance delivery needs valid positive kilometre bands and fees.");
+    }
     const patch = {
       ...rest,
       delivery_distance_config: {
