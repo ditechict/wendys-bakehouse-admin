@@ -31,7 +31,7 @@ export function Lockup({
         width={1536}
         height={1024}
         decoding="async"
-        className={`h-20 w-[120px] object-contain sm:h-24 sm:w-36 ${tone === "cream" ? "brightness-0 invert" : ""}`}
+        className={`h-12 w-[72px] object-contain sm:h-14 sm:w-[84px] ${tone === "cream" ? "brightness-0 invert" : ""}`}
       />
       {withDescriptor && (
         <span className={`eyebrow text-[9px] ${descTone}`}>Custom cakes · Toronto</span>

@@ -2,10 +2,8 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { Clock, MapPin, ShieldCheck, Sparkles } from "lucide-react";
 import { BUSINESS } from "@/data/catalog";
-import { CustomCakeMontage } from "@/components/site/CakeArtwork";
 import { CatalogNotice } from "@/components/site/CatalogNotice";
 import {
-  CUSTOM_CAKE_PRODUCT_SLUG,
   CUSTOM_CAKE_COVER_IMAGE,
   isCustomCakeCategory,
 } from "@/lib/custom-cake-contract";
@@ -18,6 +16,7 @@ import {
   Section,
 } from "@/components/site/Bits";
 import { SmartImage } from "@/components/site/SmartImage";
+import heroCake from "@/assets/hero-cake.jpg";
 import { catalogQueryOptions, categoryImage, imageSrc } from "@/lib/shop";
 
 const TITLE = "Wendy's Bakehouse — Custom Cakes in Toronto & Etobicoke";
@@ -55,7 +54,7 @@ const STEPS = [
   {
     n: "03",
     t: "Pay to hold the slot",
-    d: "Everyday items are paid in full; custom cakes require the deposit shown when ordering.",
+    d: "All products require a 70% deposit with no minimum, or may be paid in full. Delivery is collected in full at checkout.",
   },
   {
     n: "04",
@@ -72,50 +71,53 @@ function Index() {
 
   return (
     <>
-      <section className="relative bg-background text-foreground">
-        <div className="mx-auto grid max-w-[1200px] gap-10 px-5 py-14 md:min-h-[640px] md:grid-cols-12 md:items-center md:py-20">
-          <div className="relative -mx-5 -mt-14 md:absolute md:inset-y-0 md:right-0 md:mt-0 md:mx-0 md:w-[52%]">
-            <CustomCakeMontage
-              priority
-              ratio="aspect-[4/3] md:aspect-auto md:h-full"
-              className="hero-cake-montage"
-            />
-          </div>
-          <div className="relative z-10 md:order-1 md:col-span-6 md:pr-10">
-            <p className="eyebrow text-primary">Now booking {BUSINESS.bookingMonth}</p>
-            <h1 className="mt-5 text-[2.5rem] leading-[1.03] md:text-6xl">
-              Made-to-order <span className="text-primary">celebration cakes</span> in Toronto.
+      <section className="relative isolate overflow-hidden bg-[#201619] text-white">
+        <img
+          src={heroCake}
+          alt="Two-tier ivory and burgundy celebration cake with gold foil and floral accents"
+          width={1600}
+          height={1200}
+          fetchPriority="high"
+          className="absolute inset-0 -z-20 h-full w-full object-cover object-center brightness-110 md:left-auto md:w-[68%] md:object-[50%_46%]"
+        />
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 -z-10 bg-[linear-gradient(180deg,transparent_20%,rgba(32,22,25,0.4)_42%,#201619_75%)] md:bg-[linear-gradient(90deg,#201619_19%,#201619_31%,rgba(32,22,25,0.86)_43%,transparent_69%)]"
+        />
+        <div className="mx-auto flex min-h-[720px] max-w-[1200px] items-end px-5 pb-12 pt-[22rem] md:min-h-[680px] md:items-center md:py-20 xl:min-h-[760px]">
+          <div className="w-full md:max-w-[49%] md:pr-8">
+            <p className="eyebrow text-[#ffc4d5]">Now booking {BUSINESS.bookingMonth}</p>
+            <h1 className="mt-4 text-3xl font-bold leading-[1.12] text-white md:text-[2.625rem]">
+              <span className="text-[#ffc4d5]">Custom celebration cakes</span> in Toronto
             </h1>
-            <p className="mt-6 max-w-[56ch] text-lg text-muted-foreground">
-              Build your custom cake from a clear size-and-layer menu, then add only the design
-              details you want. Every choice is priced upfront by a Certified Food Handler baking to
-              order in Etobicoke.
+            <p className="mt-4 max-w-[48ch] text-sm text-white/90 md:text-base">
+              Bring every celebration detail together in one custom cake, with every size and
+              add-on priced before you order.
             </p>
             <div className="mt-8 flex flex-wrap gap-3">
               <Link
                 to="/menu"
                 className="rounded-sm bg-primary px-6 py-3.5 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90"
               >
-                Browse cakes
+                Explore cake designs
               </Link>
               <Link
-                to="/menu/$slug"
-                params={{ slug: CUSTOM_CAKE_PRODUCT_SLUG }}
-                className="rounded-sm border border-border px-6 py-3.5 text-sm font-semibold transition-colors hover:border-primary hover:text-primary"
+                to="/build-your-cake"
+                className="rounded-sm border border-white/50 bg-black/20 px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-white/15"
               >
-                Customize your cake
+                Build personal design
               </Link>
             </div>
-            <ul className="mt-10 grid gap-4 border-t border-border pt-6 text-sm text-muted-foreground sm:grid-cols-3">
+            <ul className="mt-10 grid gap-4 border-t border-white/25 pt-6 text-sm text-white/85 sm:grid-cols-3">
               <li className="flex items-center gap-2">
-                <ShieldCheck className="h-4 w-4 text-bronze" aria-hidden="true" /> Certified Food
+                <ShieldCheck className="h-4 w-4 text-[#ffc4d5]" aria-hidden="true" /> Certified Food
                 Handler
               </li>
               <li className="flex items-center gap-2">
-                <MapPin className="h-4 w-4 text-bronze" aria-hidden="true" /> Pickup in Etobicoke
+                <MapPin className="h-4 w-4 text-[#ffc4d5]" aria-hidden="true" /> Pickup in Etobicoke
               </li>
               <li className="flex items-center gap-2">
-                <Sparkles className="h-4 w-4 text-bronze" aria-hidden="true" /> Baked to order
+                <Sparkles className="h-4 w-4 text-[#ffc4d5]" aria-hidden="true" /> Baked to order
               </li>
             </ul>
           </div>
@@ -123,7 +125,7 @@ function Index() {
       </section>
 
       <Section>
-        <Eyebrow>Shop by collection</Eyebrow>
+        <Eyebrow>Explore by collection</Eyebrow>
         <h2 className="mt-4 text-3xl md:text-4xl">Celebration cakes and cupcakes.</h2>
         {(isError || (!isPending && categories.length === 0)) && (
           <CatalogNotice
@@ -216,7 +218,7 @@ function Index() {
             <h2 className="mt-4 text-3xl md:text-4xl">Featured cakes</h2>
           </div>
           <Link to="/menu" className="border-b-2 border-gold pb-1 text-sm font-semibold">
-            View the whole menu
+            View all cake designs
           </Link>
         </div>
         {(isError || (!isPending && products.length === 0)) && (
@@ -257,8 +259,8 @@ function Index() {
             <Clock className="h-6 w-6 text-gold" aria-hidden="true" />
             <h3 className="mt-4 font-display text-2xl">Dates you can trust</h3>
             <p className="mt-3 text-cocoa-foreground/70">
-              Bookings run by the month with a fixed pickup window, so your slot is real and your
-              cake is ready when you arrive.
+              Start with one of nine cake bases, then see each topper, colour, finish and tier added
+              to the total before checkout.
             </p>
           </div>
         </div>
